@@ -23,6 +23,10 @@ def get_engine():
     if not db_url:
         st.error("DATABASE_URL not found. Set it in Streamlit Secrets (cloud) or .env (local).")
         st.stop()
+    # Neon uses postgres:// but SQLAlchemy 2.x requires postgresql://
+    db_url = db_url.strip()
+    if db_url.startswith("postgres://"):
+        db_url = db_url.replace("postgres://", "postgresql://", 1)
     return create_engine(db_url)
 
 engine = get_engine()
