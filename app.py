@@ -27,8 +27,7 @@ def get_engine():
     db_url = str(db_url).strip()
     if db_url.startswith("postgres://"):
         db_url = db_url.replace("postgres://", "postgresql://", 1)
-    # Debug: show URL prefix (safe — no credentials exposed)
-    st.sidebar.caption(f"DB URL starts with: `{db_url[:25]}...` (len={len(db_url)})")
+
     try:
         return create_engine(db_url)
     except Exception as e:
@@ -97,20 +96,27 @@ def fetch_vintage_data():
     return pd.read_sql(query, engine)
 
 @st.cache_data(ttl=3600)
-def fetch_loan_level_summary():
-    query = """
+def fetch_simulator_data(income_min=0):
+    """Grade-level aggregation for simulator — lightweight query (7 rows max)."""
+    query = f"""
         SELECT 
             grade,
-            annual_income,
             SUM(funded_amount) as total_funded,
             SUM(CASE WHEN loan_status IN ('Charged Off', 'Default') THEN funded_amount ELSE 0 END) as defaulted_principal,
             SUM(CASE WHEN loan_status NOT IN ('Charged Off', 'Default') THEN funded_amount * interest_rate ELSE 0 END) as expected_interest,
-            COUNT(*) as count
+            COUNT(*) as loan_count
         FROM loans 
         JOIN borrowers ON loans.borrower_id = borrowers.borrower_id
-        GROUP BY 1, 2
+        WHERE annual_income >= {income_min}
+        GROUP BY 1
+        ORDER BY 1
     """
-    return pd.read_sql(query, engine)
+    try:
+        return pd.read_sql(query, engine)
+    except Exception as e:
+        engine.dispose()
+        st.error(f"Query failed: {e}. Please refresh the page.")
+        st.stop()
 
 # --- Sidebar Navigation ---
 st.sidebar.title("🏦 Portfolio Analytics")
@@ -241,47 +247,35 @@ elif page == "4. Policy Simulator":
     elasticity_drop = st.sidebar.number_input("Rate Hike Vol Drop (%)", value=10.0) / 100.0
     
     with st.spinner("Running simulation..."):
-        df = fetch_loan_level_summary()
+        # Fetch baseline (all loans, no income filter) and filtered data
+        base_df = fetch_simulator_data(income_min=0)
+        sim_df = fetch_simulator_data(income_min=income_min)
         
-    # Baseline calc
-    base_vol = df['total_funded'].sum()
-    base_default_rate = df['defaulted_principal'].sum() / base_vol * 100 if base_vol > 0 else 0
-    base_revenue = df['expected_interest'].sum() - (base_vol * cost_of_capital)
-    base_losses = df['defaulted_principal'].sum() * (1 - recovery_rate)
+    # --- Baseline calc (always full portfolio) ---
+    base_vol = base_df['total_funded'].sum()
+    base_default_rate = base_df['defaulted_principal'].sum() / base_vol * 100 if base_vol > 0 else 0
+    base_revenue = base_df['expected_interest'].sum() - (base_vol * cost_of_capital)
+    base_losses = base_df['defaulted_principal'].sum() * (1 - recovery_rate)
     base_profit = base_revenue - base_losses
     
-    # Sim calc
-    sim_df = df.copy()
-    
-    # Apply A
+    # --- Simulation calc (vectorized, no iterrows) ---
+    # Apply Policy A: reject grades
     if reject_grades:
         sim_df = sim_df[~sim_df['grade'].isin(reject_grades)]
-        
-    # Apply C
-    if income_min > 0:
-        sim_df = sim_df[sim_df['annual_income'] >= income_min]
-        
-    # Apply B (reprice) - this affects expected interest and volume
-    sim_vol = 0
-    sim_defaulted = 0
-    sim_revenue = 0
     
-    for _, row in sim_df.iterrows():
-        vol = row['total_funded']
-        defaulted = row['defaulted_principal']
-        interest = row['expected_interest']
-        
-        if row['grade'] in rate_hike_grades:
-            # Drop volume by elasticity
-            vol = vol * (1 - elasticity_drop)
-            defaulted = defaulted * (1 - elasticity_drop)
-            # Increase interest (2% on remaining vol)
-            interest = (interest * (1 - elasticity_drop)) + (vol * 0.02)
-            
-        sim_vol += vol
-        sim_defaulted += defaulted
-        sim_revenue += (interest - (vol * cost_of_capital))
-        
+    # Apply Policy B: reprice grades (+2% rate, with volume elasticity drop)
+    sim_df = sim_df.copy()
+    is_repriced = sim_df['grade'].isin(rate_hike_grades)
+    sim_df.loc[is_repriced, 'total_funded'] *= (1 - elasticity_drop)
+    sim_df.loc[is_repriced, 'defaulted_principal'] *= (1 - elasticity_drop)
+    sim_df.loc[is_repriced, 'expected_interest'] = (
+        sim_df.loc[is_repriced, 'expected_interest'] * (1 - elasticity_drop)
+        + sim_df.loc[is_repriced, 'total_funded'] * 0.02
+    )
+    
+    sim_vol = sim_df['total_funded'].sum()
+    sim_defaulted = sim_df['defaulted_principal'].sum()
+    sim_revenue = sim_df['expected_interest'].sum() - (sim_vol * cost_of_capital)
     sim_losses = sim_defaulted * (1 - recovery_rate)
     sim_profit = sim_revenue - sim_losses
     sim_default_rate = (sim_defaulted / sim_vol * 100) if sim_vol > 0 else 0
